@@ -4,13 +4,38 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Ma
 const weekday = d => d.getDay();
 const dateFromKey = key => new Date(`${key}T12:00:00`);
 const fmtDate = d => new Intl.DateTimeFormat('ru-RU',{weekday:'long',day:'numeric',month:'long'}).format(d);
-let state = loadState(), activeFilter='Все', currentPage='home', calendarMonth=new Date(), selectedDate=todayKey();
-
-function loadState(){try{const x=JSON.parse(localStorage.getItem('habitflow-v1'));if(x&&Array.isArray(x.habits)&&x.logs)return x;}catch(e){}return {habits:[],logs:{}}}
-function save(){localStorage.setItem('habitflow-v1',JSON.stringify(state));}
+let state = {habits:[],logs:{}}, activeFilter='Все', currentPage='home', calendarMonth=new Date(), selectedDate=todayKey();
+const DB_NAME='HabitFlowDB', DB_VERSION=1, DB_STORE='app';
+let db=null, storageMode='Инициализация…';
+function validState(x){return !!(x&&Array.isArray(x.habits)&&x.logs&&typeof x.logs==='object')}
+function readLegacy(){try{const x=JSON.parse(localStorage.getItem('habitflow-v1'));return validState(x)?x:null}catch(e){return null}}
+function openDatabase(){return new Promise((resolve,reject)=>{if(!('indexedDB' in window))return reject(new Error('IndexedDB недоступен'));const req=indexedDB.open(DB_NAME,DB_VERSION);req.onupgradeneeded=()=>{const d=req.result;if(!d.objectStoreNames.contains(DB_STORE))d.createObjectStore(DB_STORE)};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||new Error('Не удалось открыть IndexedDB'))})}
+function dbGet(){return new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readonly'),req=tx.objectStore(DB_STORE).get('state');req.onsuccess=()=>resolve(req.result||null);req.onerror=()=>reject(req.error)})}
+function dbPut(value){return new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).put(value,'state');tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error||new Error('Ошибка записи'));tx.onabort=()=>reject(tx.error||new Error('Запись отменена'))})}
+async function initializeStorage(){
+  try{
+    db=await openDatabase();
+    const stored=await dbGet();
+    if(validState(stored)){state=stored;storageMode='IndexedDB — активно';}
+    else {const legacy=readLegacy();state=legacy||{habits:[],logs:{}};if(legacy)await dbPut(state);storageMode=legacy?'IndexedDB — данные перенесены':'IndexedDB — активно';}
+    try{if(navigator.storage?.persist){const persisted=await navigator.storage.persist();storageMode+=persisted?' · постоянное хранение запрошено':' · браузер управляет очисткой';}}catch(e){}
+  }catch(err){const legacy=readLegacy();state=legacy||{habits:[],logs:{}};storageMode='Резервный режим localStorage';console.warn('HabitFlow storage:',err)}
+  render();updateStorageStatus();
+}
+async function save(){
+  let saved=false;
+  try{if(db){await dbPut(state);saved=true;}}
+  catch(err){console.error('IndexedDB save failed:',err)}
+  try{localStorage.setItem('habitflow-v1',JSON.stringify(state));saved=true;}
+  catch(err){console.error('localStorage save failed:',err)}
+  updateStorageStatus(saved?'Данные сохранены на этом устройстве':'Не удалось сохранить данные');
+  if(!saved)toast('Ошибка сохранения. Экспортируй резервную копию.');
+  return saved;
+}
+function updateStorageStatus(message){const el=$('#storageStatus');if(el)el.textContent=message||storageMode;}
 function scheduled(h,date){const d=weekday(date);if(h.schedule==='daily')return true;if(h.schedule==='weekdays')return d>=1&&d<=5;if(h.schedule==='weekends')return d===0||d===6;return (h.days||[]).includes(d)}
 function logStatus(id,key=todayKey()){return state.logs[key]?.[id]||''}
-function setStatus(id,status){const key=todayKey();state.logs[key] ||= {};if(status)state.logs[key][id]=status;else delete state.logs[key][id];save();render();toast(status==='done'?'Привычка выполнена!':'Отметка обновлена');}
+async function setStatus(id,status){const key=todayKey();state.logs[key] ||= {};if(status)state.logs[key][id]=status;else delete state.logs[key][id];render();await save();toast(status==='done'?'Привычка выполнена!':'Отметка обновлена');}
 function eligible(date){return state.habits.filter(h=>h.active!==false&&scheduled(h,date))}
 function pctFor(date){const hs=eligible(date);if(!hs.length)return 0;return Math.round(hs.filter(h=>logStatus(h.id,todayKey(date))).length/hs.length*100)}
 function render(){const now=new Date(),key=todayKey();$('#dateLabel').textContent=fmtDate(now).toUpperCase();const hs=eligible(now),done=hs.filter(h=>logStatus(h.id,key)==='done').length,p=hs.length?Math.round(done/hs.length*100):0;$('#completedCount').textContent=done;$('#totalCount').textContent=hs.length;$('#progressPercent').textContent=p+'%';$('#progressRing').style.setProperty('--progress',p+'%');$('#progressMessage').textContent=hs.length?(p===100?'Все запланированные привычки выполнены. Отличная работа!': 'Продолжай двигаться в своём темпе.'):'Добавь первую привычку и начни свой путь.';
@@ -26,14 +51,14 @@ function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':
 $('#addHabitBtn').onclick=$('#emptyAddBtn').onclick=()=>openDialog();
 $('#cancelDialog').onclick=()=>$('#habitDialog').close();
 $('#habitSchedule').onchange=()=>$('#weekdayPicker').classList.toggle('hidden',$('#habitSchedule').value!=='custom');
-$('#habitForm').onsubmit=e=>{e.preventDefault();const id=$('#habitId').value||uid(),schedule=$('#habitSchedule').value,days=[...document.querySelectorAll('#weekdayPicker input:checked')].map(x=>Number(x.value));if(schedule==='custom'&&!days.length){toast('Выбери хотя бы один день');return}const old=state.habits.find(h=>h.id===id);const h={id,name:$('#habitName').value.trim(),category:$('#habitCategory').value,icon:$('#habitIcon').value,schedule,days,negative:$('#negativeHabit').checked,active:true,createdAt:old?.createdAt||todayKey()};if(!h.name)return;const i=state.habits.findIndex(x=>x.id===id);if(i>=0)state.habits[i]=h;else state.habits.push(h);save();$('#habitDialog').close();render();toast('Привычка сохранена');};
+$('#habitForm').onsubmit=e=>{e.preventDefault();const id=$('#habitId').value||uid(),schedule=$('#habitSchedule').value,days=[...document.querySelectorAll('#weekdayPicker input:checked')].map(x=>Number(x.value));if(schedule==='custom'&&!days.length){toast('Выбери хотя бы один день');return}const old=state.habits.find(h=>h.id===id);const h={id,name:$('#habitName').value.trim(),category:$('#habitCategory').value,icon:$('#habitIcon').value,schedule,days,negative:$('#negativeHabit').checked,active:true,createdAt:old?.createdAt||todayKey()};if(!h.name)return;const i=state.habits.findIndex(x=>x.id===id);if(i>=0)state.habits[i]=h;else state.habits.push(h);$('#habitDialog').close();render();save().then(()=>toast('Привычка сохранена'));};
 $('#categoryFilters').onclick=e=>{const b=e.target.closest('[data-filter]');if(!b)return;activeFilter=b.dataset.filter;document.querySelectorAll('.filter').forEach(x=>x.classList.toggle('active',x===b));renderHabits()};
 document.querySelectorAll('.nav-item').forEach(b=>b.onclick=()=>showPage(b.dataset.page));
 function showPage(page){currentPage=page;$('#homeView').classList.toggle('hidden',page!=='home');$('#weekPanel').classList.toggle('hidden',page!=='home');['calendar','stats','settings'].forEach(p=>$('#'+p+'View').classList.toggle('hidden',page!==p));document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.page===page));}
 $('#settingsShortcut').onclick=()=>showPage('settings');$('#todayBtn').onclick=()=>{showPage('home');selectedDate=todayKey();render()};
 $('#prevMonth').onclick=()=>{calendarMonth.setMonth(calendarMonth.getMonth()-1);renderCalendar()};$('#nextMonth').onclick=()=>{calendarMonth.setMonth(calendarMonth.getMonth()+1);renderCalendar()};
 $('#exportBtn').onclick=()=>{const blob=new Blob([JSON.stringify(state,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='habitflow-backup.json';a.click();URL.revokeObjectURL(url);toast('Резервная копия подготовлена')};
-$('#importInput').onchange=async e=>{try{const data=JSON.parse(await e.target.files[0].text());if(!Array.isArray(data.habits)||!data.logs)throw Error();state=data;save();render();toast('Данные импортированы')}catch{toast('Не удалось прочитать файл')}e.target.value=''};
+$('#importInput').onchange=async e=>{try{const data=JSON.parse(await e.target.files[0].text());if(!Array.isArray(data.habits)||!data.logs)throw Error();state=data;await save();render();toast('Данные импортированы')}catch{toast('Не удалось прочитать файл')}e.target.value=''};
 $('#resetBtn').onclick=()=>{if(confirm('Удалить все привычки и историю? Это действие нельзя отменить.')){state={habits:[],logs:{}};save();render();toast('Данные сброшены')}};
 if('serviceWorker'in navigator&&location.protocol.startsWith('http'))window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
-render();
+initializeStorage();
